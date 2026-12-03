@@ -7,11 +7,19 @@ import os
 import secrets
 import sqlite3
 import time
+from contextlib import closing, contextmanager
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from http import cookies
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
+
+from contact_identity import (
+    apply_contact_repairs,
+    canonical_phone_id,
+    plan_contact_repairs,
+    resolve_sender_contact,
+)
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -25,6 +33,7 @@ ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "admin123")
 ADMIN_NAME = os.environ.get("ADMIN_NAME", "Admin")
 SESSION_TTL_SECONDS = int(os.environ.get("SESSION_TTL_SECONDS", str(60 * 60 * 12)))
 GROUP_NAME_MAX_LENGTH = 120
+CONTACT_IDENTITY_MIGRATION = "contact_identity_20261203"
 WIB = timezone(timedelta(hours=7))
 
 
@@ -32,12 +41,17 @@ def utc_now():
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
+@contextmanager
 def db():
     DATA_DIR.mkdir(exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        with conn:
+            yield conn
+    finally:
+        conn.close()
 
 
 def hash_password(password, salt=None):
@@ -111,6 +125,21 @@ def init_db():
                 created_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS contact_aliases (
+                group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+                wa_contact_id TEXT NOT NULL,
+                contact_id INTEGER NOT NULL REFERENCES contacts(id) ON DELETE RESTRICT,
+                reason TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (group_id, wa_contact_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS app_migrations (
+                name TEXT PRIMARY KEY,
+                applied_at TEXT NOT NULL,
+                details TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS webhook_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 wa_message_id TEXT,
@@ -147,6 +176,8 @@ def init_db():
                 ON messages(group_id, wa_timestamp DESC);
             CREATE INDEX IF NOT EXISTS idx_messages_sender
                 ON messages(sender_id);
+            CREATE INDEX IF NOT EXISTS idx_messages_group_sender
+                ON messages(group_id, sender_id);
             CREATE INDEX IF NOT EXISTS idx_messages_body
                 ON messages(body);
             CREATE INDEX IF NOT EXISTS idx_webhook_events_received_at
@@ -182,6 +213,33 @@ def init_db():
                 """,
                 (ADMIN_NAME, salt, password_hash, utc_now(), ADMIN_EMAIL),
             )
+
+    migrate_contact_identities()
+
+
+def migrate_contact_identities():
+    with db() as conn:
+        if conn.execute("SELECT 1 FROM app_migrations WHERE name = ?", (CONTACT_IDENTITY_MIGRATION,)).fetchone():
+            return
+        plan = plan_contact_repairs(conn)
+        backup_path = None
+        if plan["repairs"]:
+            backup_dir = DATA_DIR / "backups"
+            backup_dir.mkdir(exist_ok=True)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            backup_path = backup_dir / f"contacts-before-repair-{stamp}-{secrets.token_hex(4)}.sqlite3"
+            with closing(sqlite3.connect(backup_path)) as backup:
+                conn.backup(backup)
+            backup_path.chmod(0o600)
+        now = utc_now()
+        conn.execute("BEGIN IMMEDIATE")
+        report = apply_contact_repairs(conn, plan, now)
+        report["backup"] = str(backup_path) if backup_path else None
+        conn.execute(
+            "INSERT INTO app_migrations (name, applied_at, details) VALUES (?, ?, ?)",
+            (CONTACT_IDENTITY_MIGRATION, now, json.dumps(report)),
+        )
+    print("Contact identity repair: " + json.dumps(report))
 
 
 def migrate_daily_group_changes(conn):
@@ -405,21 +463,34 @@ def extract_waha_message(payload):
             f"{chat_id}|{data.get('timestamp')}|{data.get('from')}|{body}".encode("utf-8")
         ).hexdigest()
 
-    sender_id = first_text(
+    sender_ids = [
         data.get("author"),
         data.get("participant"),
-        data.get("from"),
         sender.get("id"),
-        sender.get("pushname"),
         deep_get(data, [("key", "participant")]),
-    )
+        deep_get(data, [("_data", "key", "participant")]),
+        deep_get(data, [("_data", "Info", "Sender")]),
+        deep_get(message, [("key", "participant")]),
+        data.get("from") if not is_group else None,
+    ]
+    source_sender_id = first_text(*sender_ids) or "unknown"
+    sender_ids.extend([
+        deep_get(data, [("key", "participantAlt")]),
+        deep_get(data, [("_data", "key", "participantAlt")]),
+        deep_get(data, [("_data", "Info", "SenderAlt")]),
+        deep_get(message, [("key", "participantAlt")]),
+    ])
+    sender_aliases = list(dict.fromkeys(value.strip() for value in sender_ids if isinstance(value, str) and value.strip()))
+    sender_id = next((phone for value in sender_aliases if (phone := canonical_phone_id(value))), source_sender_id)
     sender_name = first_text(
         data.get("notifyName"),
         data.get("pushName"),
         data.get("senderName"),
         sender.get("name"),
         sender.get("pushname"),
-        sender_id,
+        deep_get(data, [("_data", "Info", "PushName")]),
+        deep_get(data, [("_data", "notifyName"), ("_data", "pushName")]),
+        source_sender_id if source_sender_id != "unknown" else None,
         "Unknown",
     )
     group_name = first_text(
@@ -446,6 +517,8 @@ def extract_waha_message(payload):
         "group_name": group_name,
         "participant_count": participant_count,
         "sender_id": sender_id or "unknown",
+        "source_sender_id": source_sender_id,
+        "sender_aliases": sender_aliases,
         "sender_name": sender_name,
         "body": body,
         "wa_timestamp": wa_timestamp,
@@ -490,6 +563,7 @@ def upsert_message(payload):
         "group_name": parsed["group_name"],
         "participant_count": parsed["participant_count"],
         "sender_id": parsed["sender_id"],
+        "source_sender_id": parsed["source_sender_id"],
         "sender_name": parsed["sender_name"],
         "body": parsed["body"],
         "wa_timestamp": parsed["wa_timestamp"],
@@ -528,26 +602,7 @@ def upsert_message(payload):
         )
         group = conn.execute("SELECT id FROM groups WHERE wa_chat_id = ?", (parsed["chat_id"],)).fetchone()
 
-        conn.execute(
-            """
-            INSERT INTO contacts (wa_contact_id, display_name, phone_number, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(wa_contact_id) DO UPDATE SET
-                display_name = excluded.display_name,
-                phone_number = COALESCE(excluded.phone_number, contacts.phone_number),
-                updated_at = excluded.updated_at
-            """,
-            (
-                parsed["sender_id"],
-                parsed["sender_name"],
-                parsed["sender_id"].split("@")[0] if "@" in parsed["sender_id"] else None,
-                now,
-                now,
-            ),
-        )
-        sender = conn.execute(
-            "SELECT id FROM contacts WHERE wa_contact_id = ?", (parsed["sender_id"],)
-        ).fetchone()
+        sender = resolve_sender_contact(conn, parsed, group["id"], now)
 
         cur = conn.execute(
             """
@@ -567,6 +622,7 @@ def upsert_message(payload):
                 now,
             ),
         )
+        apply_contact_repairs(conn, plan_contact_repairs(conn, group["id"]), now)
         insert_webhook_event(conn, parsed, "stored")
         return {"status": "stored", "message_id": cur.lastrowid, "group_id": group["id"]}
 
@@ -1235,8 +1291,14 @@ class AppHandler(SimpleHTTPRequestHandler):
             # Stored ISO timestamps can carry different UTC offsets and precision.
             timestamp = "message_timestamp_key(messages.wa_timestamp)"
         if query_value(query, "sender_id"):
-            clauses.append("contacts.id = ?")
-            params.append(query_value(query, "sender_id"))
+            clauses.append(
+                """(contacts.id = ? OR contacts.id IN (
+                    SELECT contact_aliases.contact_id FROM contact_aliases
+                    JOIN contacts AS original ON original.wa_contact_id = contact_aliases.wa_contact_id
+                    WHERE original.id = ? AND contact_aliases.group_id = ?
+                ))"""
+            )
+            params.extend((query_value(query, "sender_id"), query_value(query, "sender_id"), group_id))
         if start:
             clauses.append(f"{timestamp} >= ?")
             params.append(start)

@@ -9,7 +9,7 @@ WORKDIR /app
 
 RUN addgroup --system app && adduser --system --ingroup app app
 
-COPY app.py README.md PRD.md ./
+COPY app.py contact_identity.py README.md PRD.md ./
 COPY static ./static
 
 RUN mkdir -p /app/data && chown -R app:app /app

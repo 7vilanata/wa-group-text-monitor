@@ -76,6 +76,24 @@ ADMIN_NAME=Admin
 
 Semua data aplikasi disimpan di database SQLite pada volume tersebut. Tidak ada file storage untuk konten WhatsApp.
 
+### Perbaikan identitas author setelah pergantian engine WAHA
+
+Author dengan nomor Indonesia dinormalkan menjadi `62…@c.us`. Sufiks perangkat seperti `:34` dihapus, dan domain `@s.whatsapp.net` disamakan dengan `@c.us`. Untuk webhook NOWEB/GOWS, aplikasi juga membaca identitas peserta dan nomor alternatif pengirim dari `participantAlt` atau `_data.Info.SenderAlt` jika tersedia. ID `@lid` diperlakukan sebagai ID terpisah, termasuk jika digitnya dimulai dengan `62`.
+
+Saat versi ini pertama kali dijalankan, aplikasi memperbaiki identitas pada pesan lama. ID numerik lain dicocokkan berdasarkan nama yang sama (mengabaikan kapitalisasi dan spasi berlebih) **dalam grup yang sama**, hanya jika ada satu nomor `62…` yang cocok. Dua nomor valid dengan nama yang sama tetap menjadi kontak terpisah. Nama tanpa pasangan nomor atau dengan beberapa kandidat tidak digabung otomatis.
+
+Sebelum memperbaiki data lama, aplikasi membuat snapshot SQLite di `/app/data/backups/contacts-before-repair-*.sqlite3`. Perbaikan berjalan dalam satu transaksi dan dicatat di `app_migrations`, sehingga restart tidak mengulangi migrasi. Jumlah kontak yang ditautkan, pesan yang dipindahkan, serta identitas ambigu/belum terpetakan ditulis ke log startup. Riwayat pesan, ID pesan, timestamp, payload asal, dan catatan kontak asal tetap tersimpan.
+
+Pemetaan alias disimpan per grup di `contact_aliases`. Pesan berikutnya dari ID lama memakai kontak dengan nomor yang benar. Jika nomor baru yang cocok baru muncul kemudian, pesan lama di grup tersebut ikut diperbaiki. Daftar anggota dan seluruh API pesan memakai kontak hasil perbaikan. Filter `sender_id` lama tetap dapat digunakan.
+
+Deploy ulang aplikasi melalui EasyPanel untuk menjalankan perbaikan pada database persisten server. Database lokal dan database server merupakan dua database terpisah.
+
+Jalankan pengujian identitas author dengan:
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
 Catatan admin login:
 
 - `ADMIN_EMAIL` menentukan email admin yang dibuat otomatis.
@@ -354,11 +372,13 @@ Schema utama:
 
 - `groups`
 - `contacts`
+- `contact_aliases`
 - `messages`
 - `users`
 - `sessions`
 - `webhook_events`
 - `group_access`
 - `daily_group_changes`
+- `app_migrations`
 
 Catatan: `data/app.db` adalah database SQLite aplikasi. Ini bukan file storage untuk konten WhatsApp.
