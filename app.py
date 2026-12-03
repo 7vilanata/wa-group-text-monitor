@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
+APP_ROUTES = {"/", "/login", "/dashboard", "/prioritas", "/raw-data", "/guru", "/chat"}
 DATA_DIR = BASE_DIR / "data"
 DB_PATH = DATA_DIR / "app.db"
 WEBHOOK_SECRET = os.environ.get("WAHA_WEBHOOK_SECRET", "dev-secret")
@@ -647,7 +648,7 @@ class AppHandler(SimpleHTTPRequestHandler):
         if path.startswith("/api/"):
             self.handle_api_get(path, query)
             return
-        if path == "/" or path == "/login":
+        if (path.rstrip("/") or "/") in APP_ROUTES:
             self.serve_static("index.html")
             return
         if path.startswith("/static/"):
@@ -659,7 +660,7 @@ class AppHandler(SimpleHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
 
-        if path == "/" or path == "/login":
+        if (path.rstrip("/") or "/") in APP_ROUTES:
             self.serve_static("index.html", head_only=True)
             return
         if path.startswith("/static/"):

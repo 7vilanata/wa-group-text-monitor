@@ -21,6 +21,18 @@ Buka:
 http://127.0.0.1:8000
 ```
 
+Setiap tampilan memiliki URL sendiri yang dapat disalin, dibuka langsung, atau dibuka di tab baru:
+
+| Tampilan | Path | URL produksi |
+| --- | --- | --- |
+| Dashboard | `/dashboard` | `https://pantau.syarihub.id/dashboard` |
+| Prioritas | `/prioritas` | `https://pantau.syarihub.id/prioritas` |
+| Raw Data | `/raw-data` | `https://pantau.syarihub.id/raw-data` |
+| Guru | `/guru` | `https://pantau.syarihub.id/guru` |
+| Chat | `/chat` | `https://pantau.syarihub.id/chat` |
+
+URL berubah saat memilih menu dan tetap membuka tampilan yang sama setelah refresh. Tombol Back/Forward browser juga mengikuti perpindahan tampilan. Jika belum login, login akan ditampilkan di URL tujuan dan setelah berhasil masuk tampilan tersebut langsung dibuka. URL `/` dan `/login` tetap tersedia sebagai pintu masuk ke Dashboard.
+
 Login default:
 
 ```text

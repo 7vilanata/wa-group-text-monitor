@@ -262,6 +262,7 @@ select:focus {
   background: transparent;
   color: #50515e;
   font-weight: 650;
+  text-decoration: none;
 }
 
 .view-tab span {

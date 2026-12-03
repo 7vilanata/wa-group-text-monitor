@@ -1,9 +1,22 @@
+const VIEW_ROUTES = {
+  dashboard: "/dashboard",
+  priority: "/prioritas",
+  "raw-data": "/raw-data",
+  teacher: "/guru",
+  chat: "/chat",
+};
+
+function viewFromLocation() {
+  const path = window.location.pathname.replace(/\/+$/, "") || "/";
+  return Object.keys(VIEW_ROUTES).find((view) => VIEW_ROUTES[view] === path) || "dashboard";
+}
+
 const state = {
   user: null,
   groups: [],
   groupsRequest: 0,
   selectedGroupId: null,
-  currentView: "dashboard",
+  currentView: viewFromLocation(),
   contacts: [],
   dailyChanges: [],
   dashboardDateRange: {
@@ -488,7 +501,7 @@ async function boot() {
   if (session.user) {
     state.user = session.user;
     show("app");
-    switchView(state.currentView, { load: false });
+    switchView(viewFromLocation(), { load: false, history: "replace" });
     try {
       await refreshAll();
     } catch (error) {
@@ -513,7 +526,7 @@ async function login(event) {
     });
     state.user = data.user;
     show("app");
-    switchView(state.currentView, { load: false });
+    switchView(viewFromLocation(), { load: false, history: "replace" });
     try {
       await refreshAll();
     } catch (error) {
@@ -533,8 +546,7 @@ async function logout() {
   state.selectedGroupId = null;
   setGroupNameEditing(false);
   renderGroupHeader();
-  state.currentView = "dashboard";
-  switchView(state.currentView, { load: false });
+  switchView(state.currentView, { load: false, history: "none" });
   stopPolling();
   show("login");
 }
@@ -748,8 +760,13 @@ function renderMessages(messages, { preserveScroll = true } = {}) {
   state.lastRenderedGroupId = state.selectedGroupId;
 }
 
-function switchView(view, { load = true } = {}) {
+function switchView(view, { load = true, history = "push" } = {}) {
   state.currentView = view;
+  const path = VIEW_ROUTES[view];
+  if (history !== "none" && window.location.pathname !== path) {
+    const method = history === "replace" ? "replaceState" : "pushState";
+    window.history[method](null, "", path);
+  }
   const isDashboard = view === "dashboard";
   const isPriority = view === "priority";
   const isRawData = view === "raw-data";
@@ -758,11 +775,13 @@ function switchView(view, { load = true } = {}) {
   const isDailyView = isDashboard || isPriority || isRawData;
   const isWideView = isDailyView || isTeacher;
   $("#app-view").classList.toggle("dashboard-mode", isWideView);
-  $("#chat-tab").classList.toggle("active", isChat);
-  $("#dashboard-tab").classList.toggle("active", isDashboard);
-  $("#priority-tab").classList.toggle("active", isPriority);
-  $("#raw-data-tab").classList.toggle("active", isRawData);
-  $("#teacher-tab").classList.toggle("active", isTeacher);
+  Object.keys(VIEW_ROUTES).forEach((name) => {
+    const tab = $(`#${name}-tab`);
+    const active = name === view;
+    tab.classList.toggle("active", active);
+    if (active) tab.setAttribute("aria-current", "page");
+    else tab.removeAttribute("aria-current");
+  });
   $(".sidebar").classList.toggle("hidden", isWideView);
   $("#chat-sidebar-tools").classList.toggle("hidden", isWideView);
   $("#chat-view").classList.toggle("hidden", !isChat);
@@ -1464,11 +1483,16 @@ function renderSearchResults(results) {
 
 on("#login-form", "submit", login);
 on("#logout-button", "click", logout);
-on("#dashboard-tab", "click", () => switchView("dashboard"));
-on("#priority-tab", "click", () => switchView("priority"));
-on("#raw-data-tab", "click", () => switchView("raw-data"));
-on("#teacher-tab", "click", () => switchView("teacher"));
-on("#chat-tab", "click", () => switchView("chat"));
+Object.keys(VIEW_ROUTES).forEach((view) => {
+  on(`#${view}-tab`, "click", (event) => {
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    switchView(view);
+  });
+});
+window.addEventListener("popstate", () => {
+  switchView(viewFromLocation(), { load: Boolean(state.user), history: "none" });
+});
 on("#refresh-button", "click", () => refreshAll());
 on("#group-search", "input", () => loadGroups().catch(() => {}));
 on("#group-list", "scroll", ({ currentTarget }) => {
