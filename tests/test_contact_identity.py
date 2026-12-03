@@ -22,6 +22,21 @@ class PhoneIdentityTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertIsNone(canonical_phone_id(value))
 
+    def test_international_phone_ids_normalize_to_a_number_without_device_suffix(self):
+        for number in ["601112220001", "6591234001", "491512340001", "447700900001", "14155550100"]:
+            for value in [f"{number}@c.us", f"{number}@s.whatsapp.net", f"{number}:34@s.whatsapp.net", f"+{number}"]:
+                with self.subTest(value=value):
+                    self.assertEqual(canonical_phone_id(value), f"{number}@c.us")
+
+    def test_untyped_numeric_ids_and_malformed_phone_numbers_are_not_phone_candidates(self):
+        for value in [
+            "234560000001", "247342905217045", "491512340001", "601112220001@lid",
+            "0123456789@c.us", "123@c.us", "1234567890123456@s.whatsapp.net",
+            "491512340001:abc@c.us", "+491512340001@lid",
+        ]:
+            with self.subTest(value=value):
+                self.assertIsNone(canonical_phone_id(value))
+
     def test_engine_specific_fields_identify_the_sender(self):
         examples = [
             {"author": "628111000001:34@s.whatsapp.net"},
@@ -180,6 +195,42 @@ class ContactRepairTests(unittest.TestCase):
         self.send("234560000001@lid", name="Nama Baru", _data={"Info": {"SenderAlt": "628111000001@s.whatsapp.net"}})
         self.assertEqual(self.active_senders(first["group_id"]), ["628111000001@c.us"])
 
+    def test_international_history_merges_and_preserves_every_message(self):
+        for index, number in enumerate(["601112220001", "6591234001", "491512340001"]):
+            group = f"international-{index}@g.us"
+            group_id, _ = self.seed(f"{number}@s.whatsapp.net", group=group)
+            self.seed(f"{number}:34@c.us", group=group)
+            self.seed(f"23456000000{index}@lid", group=group)
+            with app.db() as conn:
+                before = [tuple(row) for row in conn.execute(
+                    "SELECT id, body, wa_timestamp, raw_payload FROM messages WHERE group_id = ? ORDER BY id", (group_id,)
+                )]
+            self.repair()
+            self.assertEqual(self.active_senders(group_id), [f"{number}@c.us"])
+            with app.db() as conn:
+                after = [tuple(row) for row in conn.execute(
+                    "SELECT id, body, wa_timestamp, raw_payload FROM messages WHERE group_id = ? ORDER BY id", (group_id,)
+                )]
+                self.assertEqual(before, after)
+                self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_international_payload_phone_repairs_lid_and_future_name_changes(self):
+        first = self.send("234560000001@lid", name="Nama Lama")
+        self.send("234560000001@lid", _data={"Info": {"SenderAlt": "601112220001@s.whatsapp.net"}})
+        self.send("234560000001@lid", name="Nama Baru")
+        self.assertEqual(self.active_senders(first["group_id"]), ["601112220001@c.us"])
+        with app.db() as conn:
+            self.assertEqual(conn.execute("SELECT display_name FROM contacts WHERE wa_contact_id = '601112220001@c.us'").fetchone()[0], "Nama Baru")
+
+    def test_different_indonesian_and_international_numbers_remain_ambiguous(self):
+        group_id, _ = self.seed("628111000001@c.us")
+        self.seed("601112220001@c.us")
+        self.seed("234560000001@lid")
+        report = self.repair()
+        self.assertEqual(report["ambiguous"], 1)
+        self.assertEqual(report["moved_messages"], 0)
+        self.assertEqual(len(self.active_senders(group_id)), 3)
+
     def test_missing_name_does_not_replace_the_existing_name_with_a_number(self):
         self.send("628111000001@c.us", name="Ayu")
         self.send("628111000001:34@s.whatsapp.net", name=None)
@@ -236,6 +287,38 @@ class ContactRepairTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             app.init_db()
         self.assertEqual(self.active_senders(group_id), ["628111000001@c.us"])
+
+    def test_international_migration_runs_after_indonesian_migration_and_keeps_vinci_unchanged(self):
+        foreign_group, original_id = self.seed("601112220001@s.whatsapp.net")
+        self.seed("234560000001@lid")
+        vinci_group, _ = self.seed("628111000001@c.us", "Vinci", "vinci@g.us")
+        self.seed("628111000002@c.us", "Vinci", "vinci@g.us")
+        self.seed("234560000002@lid", "Vinci", "vinci@g.us")
+        with app.db() as conn:
+            before_vinci = [tuple(row) for row in conn.execute("SELECT * FROM messages WHERE group_id = ? ORDER BY id", (vinci_group,))]
+            conn.execute("DELETE FROM app_migrations")
+            conn.execute(
+                "INSERT INTO app_migrations (name, applied_at, details) VALUES (?, ?, ?)",
+                ("contact_identity_20261203", app.utc_now(), '{"moved_messages": 1}'),
+            )
+        with contextlib.redirect_stdout(io.StringIO()):
+            app.init_db()
+        self.assertEqual(self.active_senders(foreign_group), ["601112220001@c.us"])
+        self.assertEqual(len(self.active_senders(vinci_group)), 3)
+        with app.db() as conn:
+            self.assertEqual(before_vinci, [tuple(row) for row in conn.execute("SELECT * FROM messages WHERE group_id = ? ORDER BY id", (vinci_group,))])
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM contact_aliases WHERE group_id = ?", (vinci_group,)).fetchone()[0], 0)
+            self.assertEqual({row["name"] for row in conn.execute("SELECT name FROM app_migrations")}, {"contact_identity_20261203", app.CONTACT_IDENTITY_MIGRATION})
+            report = json.loads(conn.execute("SELECT details FROM app_migrations WHERE name = ?", (app.CONTACT_IDENTITY_MIGRATION,)).fetchone()[0])
+            self.assertEqual(report["ambiguous"], 1)
+            self.assertEqual(report["moved_messages"], 2)
+        backups = list((self.data_dir / "backups").glob("*.sqlite3"))
+        self.assertEqual(len(backups), 1)
+        with contextlib.closing(sqlite3.connect(backups[0])) as backup:
+            self.assertEqual(backup.execute("SELECT sender_id FROM messages WHERE group_id = ? ORDER BY id", (foreign_group,)).fetchone()[0], original_id)
+        with contextlib.redirect_stdout(io.StringIO()):
+            app.init_db()
+        self.assertEqual(list((self.data_dir / "backups").glob("*.sqlite3")), backups)
 
     def test_failed_startup_repair_rolls_back_message_changes_and_aliases(self):
         group_id, original_id = self.seed("628111000001:34@s.whatsapp.net")

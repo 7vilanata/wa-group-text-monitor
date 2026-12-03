@@ -4,13 +4,17 @@ import re
 import unicodedata
 
 
-PHONE_ID = re.compile(r"(62[0-9]+)(?::[0-9]+)?(?:@(?:c\.us|s\.whatsapp\.net))?", re.IGNORECASE)
-CONTACT_ID = re.compile(r"[0-9]+(?::[0-9]+)?(?:@(?:c\.us|s\.whatsapp\.net|lid))?", re.IGNORECASE)
+PHONE_ID = re.compile(r"\+?([1-9][0-9]{6,14})(?::[0-9]+)?@(?:c\.us|s\.whatsapp\.net)", re.IGNORECASE)
+# Untyped numeric IDs can also be LIDs. Keep the existing Indonesian form and
+# require an explicit '+' for other untyped international phone numbers.
+BARE_PHONE_ID = re.compile(r"(62[0-9]{5,13}|\+[1-9][0-9]{6,14})(?::[0-9]+)?")
+CONTACT_ID = re.compile(r"\+?[0-9]+(?::[0-9]+)?(?:@(?:c\.us|s\.whatsapp\.net|lid))?", re.IGNORECASE)
 
 
 def canonical_phone_id(value):
-    match = PHONE_ID.fullmatch(str(value or "").strip())
-    return f"{match[1]}@c.us" if match else None
+    value = str(value or "").strip()
+    match = PHONE_ID.fullmatch(value) or BARE_PHONE_ID.fullmatch(value)
+    return f"{match[1].lstrip('+')}@c.us" if match else None
 
 
 def contact_name_key(value):

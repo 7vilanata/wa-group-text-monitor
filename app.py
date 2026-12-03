@@ -33,7 +33,7 @@ ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "admin123")
 ADMIN_NAME = os.environ.get("ADMIN_NAME", "Admin")
 SESSION_TTL_SECONDS = int(os.environ.get("SESSION_TTL_SECONDS", str(60 * 60 * 12)))
 GROUP_NAME_MAX_LENGTH = 120
-CONTACT_IDENTITY_MIGRATION = "contact_identity_20261203"
+CONTACT_IDENTITY_MIGRATION = "contact_identity_20261203_international"
 WIB = timezone(timedelta(hours=7))
 
 
